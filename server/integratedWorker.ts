@@ -33,6 +33,7 @@ import {
   countryToLocaleTimezone,
   discoverFreeProxies,
   ensureWorkingProxyForAccount,
+  isNetworkOrProxyTimeoutError,
   maskProxyUrl,
   testProxyConnection,
   validateProxyUrl,
@@ -187,7 +188,10 @@ async function authenticateRequest(req: express.Request): Promise<AuthResult> {
 }
 
 const activeContexts = new Map<string, BrowserContext>();
-const activeContextMeta = new Map<string, { engineUsed: string; proxyUrl: string | null }>();
+const activeContextMeta = new Map<
+  string,
+  { engineUsed: string; proxyUrl: string | null; proxyMode: string }
+>();
 const contextLocks = new Map<string, Promise<unknown>>();
 const activeJobs = new Set<string>();
 const activeViewerCounts = new Map<string, number>();
@@ -196,7 +200,8 @@ const lastPublishByAccount = new Map<string, number>();
 async function withAccountLock<T>(
   accountId: string,
   fn: (ctx: BrowserContext) => Promise<T>,
-  dbOverride?: SupabaseClient
+  dbOverride?: SupabaseClient,
+  opts?: { forceDirect?: boolean }
 ): Promise<T> {
   const prev = contextLocks.get(accountId) || Promise.resolve();
   let release!: () => void;
@@ -209,7 +214,7 @@ async function withAccountLock<T>(
   );
   await prev;
   try {
-    const ctx = await getOrLaunchAccountContext(accountId, dbOverride);
+    const ctx = await getOrLaunchAccountContext(accountId, dbOverride, opts);
     return await fn(ctx);
   } finally {
     release();
@@ -218,10 +223,11 @@ async function withAccountLock<T>(
 
 async function getOrLaunchAccountContext(
   accountId: string,
-  dbOverride?: SupabaseClient
+  dbOverride?: SupabaseClient,
+  opts?: { forceDirect?: boolean }
 ): Promise<BrowserContext> {
   const existing = activeContexts.get(accountId);
-  if (existing) {
+  if (existing && !opts?.forceDirect) {
     try {
       existing.pages();
       return existing;
@@ -229,6 +235,9 @@ async function getOrLaunchAccountContext(
       activeContexts.delete(accountId);
       activeContextMeta.delete(accountId);
     }
+  }
+  if (existing && opts?.forceDirect) {
+    await closeAccountContext(accountId);
   }
 
   const dbClient = dbOverride || supabaseAdmin;
@@ -268,8 +277,14 @@ async function getOrLaunchAccountContext(
     }
   }
 
-  const proxyInfo =
-    dbClient && accountRow
+  const effectiveProxyMode = opts?.forceDirect ? 'direct' : (accountRow?.proxy_mode || 'auto').toLowerCase();
+  const proxyInfo = opts?.forceDirect
+    ? {
+        proxyUrl: null,
+        timezone: accountRow?.proxy_timezone || 'Asia/Jakarta',
+        locale: accountRow?.proxy_locale || 'id-ID',
+      }
+    : dbClient && accountRow
       ? await ensureWorkingProxyForAccount(dbClient, accountRow)
       : {
           proxyUrl: accountRow?.proxy_url || null,
@@ -295,6 +310,7 @@ async function getOrLaunchAccountContext(
   activeContextMeta.set(accountId, {
     engineUsed: launched.engineUsed,
     proxyUrl: proxyInfo.proxyUrl,
+    proxyMode: effectiveProxyMode,
   });
 
   context.on('close', () => {
@@ -322,6 +338,107 @@ async function closeAccountContext(accountId: string): Promise<void> {
     activeContexts.delete(accountId);
     activeContextMeta.delete(accountId);
     await ctx.close().catch(() => {});
+  }
+}
+
+async function navigateFacebookPage(
+  page: Page,
+  targetUrl: string,
+  timeoutMs = 60000
+): Promise<void> {
+  try {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    const isWaitTimeout = /Timeout\s+\d+ms\s+exceeded/i.test(msg);
+    if (isWaitTimeout) {
+      const currentUrl = page.url();
+      const hasBody = await page
+        .evaluate(() => Boolean(document.body && document.body.innerHTML.length > 100))
+        .catch(() => false);
+      if (currentUrl.includes('facebook.com') && hasBody) {
+        return;
+      }
+      await page.goto(targetUrl, {
+        waitUntil: 'commit',
+        timeout: Math.min(45000, timeoutMs),
+      });
+      await page
+        .waitForFunction(
+          () => Boolean(document.body && document.body.children.length > 0),
+          undefined,
+          { timeout: 15000 }
+        )
+        .catch(() => {});
+      return;
+    }
+    throw err;
+  }
+}
+
+function formatFacebookNavigationError(
+  err: unknown,
+  targetUrl: string,
+  meta?: { proxyUrl: string | null; proxyMode: string }
+): Error {
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Gagal membuka Facebook.');
+  if (!isNetworkOrProxyTimeoutError(err)) {
+    return err instanceof Error ? err : new Error(rawMsg);
+  }
+  if (meta?.proxyUrl) {
+    return new Error(
+      `Koneksi ke ${targetUrl} timeout (${maskProxyUrl(meta.proxyUrl)}). Proxy lambat/diblokir Facebook — ubah ke "Direct (Tanpa Proxy)" atau ganti proxy di menu Anti-Blok & Proxy.`
+    );
+  }
+  return new Error(
+    `Koneksi ke ${targetUrl} timeout (net::ERR_TIMED_OUT). Pastikan jaringan internet/DNS komputer atau VPS ini dapat mengakses www.facebook.com tanpa terblokir firewall/ISP, lalu coba lagi.`
+  );
+}
+
+async function runWithAutoProxyRecovery<T>(
+  accountId: string,
+  db: SupabaseClient | undefined,
+  targetUrlHint: string,
+  fn: (context: BrowserContext) => Promise<T>
+): Promise<T> {
+  try {
+    return await withAccountLock(accountId, fn, db);
+  } catch (err) {
+    const meta = activeContextMeta.get(accountId);
+    const usedAutoProxy = Boolean(meta?.proxyUrl) && meta?.proxyMode !== 'manual';
+    if (usedAutoProxy && isNetworkOrProxyTimeoutError(err)) {
+      console.warn(
+        `[Worker] Timeout via auto-proxy (${maskProxyUrl(meta?.proxyUrl)}) untuk ${accountId}, fallback ke Direct...`
+      );
+      await closeAccountContext(accountId);
+      if (db) {
+        try {
+          await db
+            .from('social_accounts')
+            .update({
+              proxy_mode: 'direct',
+              proxy_url: null,
+              proxy_exit_ip: null,
+              proxy_isp: 'Direct Connection',
+              proxy_is_residential: false,
+              proxy_last_checked_at: new Date().toISOString(),
+            })
+            .eq('id', accountId);
+        } catch {
+          // Ignore DB update failure during direct fallback recovery
+        }
+      }
+      try {
+        return await withAccountLock(accountId, fn, db, { forceDirect: true });
+      } catch (retryErr) {
+        throw formatFacebookNavigationError(
+          retryErr,
+          targetUrlHint,
+          activeContextMeta.get(accountId)
+        );
+      }
+    }
+    throw formatFacebookNavigationError(err, targetUrlHint, meta);
   }
 }
 
@@ -665,7 +782,8 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
       ...sanitizeAttributes((listing?.attributes as Record<string, unknown>) || {}),
     };
 
-    await withAccountLock(job.account_id, async (context) => {
+    const targetCreateUrl = `https://www.facebook.com${categorySchema.fbCreatePath}`;
+    await runWithAutoProxyRecovery(job.account_id, db, targetCreateUrl, async (context) => {
       const page = context.pages()[0] || (await context.newPage());
       await page.bringToFront();
 
@@ -673,7 +791,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
       const needsWarmup =
         !accGuard?.last_warmup_at || Date.now() - Date.parse(accGuard.last_warmup_at) > 25 * 60 * 1000;
       if (needsWarmup) {
-        await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await navigateFacebookPage(page, 'https://www.facebook.com/', 45000);
         await humanSleep(2200, 3800);
         await humanScroll(page, humanBetween(180, 420));
         await humanSleep(1400, 2600);
@@ -683,10 +801,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
           .eq('id', job.account_id);
       }
 
-      await page.goto(`https://www.facebook.com${categorySchema.fbCreatePath}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 60000,
-      });
+      await navigateFacebookPage(page, targetCreateUrl, 60000);
       await humanSleep(2400, 4200);
       await humanScroll(page, humanBetween(80, 180));
 
@@ -930,7 +1045,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
           worker_status_detail: 'Berhasil tayang di Facebook Marketplace.',
         }
       );
-    }, db);
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal menjalankan upload otomatis.';
     await updateJob(
@@ -950,17 +1065,18 @@ async function syncInboxForAccount(
   let syncedThreads = 0;
   let newMessages = 0;
   try {
-    await withAccountLock(accountId, async (context) => {
-      const existing = context
-        .pages()
-        .find((p) => p.url().includes('/marketplace/inbox') || p.url().includes('/messages'));
-      const page = existing || (await context.newPage());
+    await runWithAutoProxyRecovery(
+      accountId,
+      db,
+      'https://www.facebook.com/marketplace/inbox',
+      async (context) => {
+        const existing = context
+          .pages()
+          .find((p) => p.url().includes('/marketplace/inbox') || p.url().includes('/messages'));
+        const page = existing || (await context.newPage());
 
-      await page.goto('https://www.facebook.com/marketplace/inbox', {
-        waitUntil: 'domcontentloaded',
-        timeout: 45000,
-      });
-      await humanSleep(2200, 3200);
+        await navigateFacebookPage(page, 'https://www.facebook.com/marketplace/inbox', 45000);
+        await humanSleep(2200, 3200);
 
       const session = await inspectFacebookSession(context, page);
       if (!session.loggedIn) {
@@ -1163,7 +1279,7 @@ async function processOutboundQueue(db: SupabaseClient): Promise<number> {
             : `https://www.facebook.com/messages/t/${row.external_thread_id}`
           : 'https://www.facebook.com/marketplace/inbox';
 
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await navigateFacebookPage(page, targetUrl, 45000);
         await humanPause(page, 1800, 3200);
 
         const session = await inspectFacebookSession(context, page);
@@ -1392,29 +1508,34 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
         return;
       }
 
-      const status = await withAccountLock(accountId, async (context) => {
-        const page = context.pages()[0] || (await context.newPage());
-        await page.bringToFront();
-        if (!page.url().includes('facebook.com')) {
-          await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 });
-        }
-        await humanSleep(1200, 1800);
-        const resCheck = await inspectFacebookSession(context, page);
-        if (resCheck.loggedIn) {
-          const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
-          if (liveCookies.length > 0) {
-            await saveEncryptedAccountCookies(
-              supabaseAdmin || db,
-              accountId,
-              acc.owner_id,
-              liveCookies,
-              'browser',
-              Boolean(supabaseAdmin)
-            ).catch(() => {});
+      const status = await runWithAutoProxyRecovery(
+        accountId,
+        db,
+        'https://www.facebook.com/',
+        async (context) => {
+          const page = context.pages()[0] || (await context.newPage());
+          await page.bringToFront();
+          if (!page.url().includes('facebook.com')) {
+            await navigateFacebookPage(page, 'https://www.facebook.com/', 45000);
           }
+          await humanSleep(1200, 1800);
+          const resCheck = await inspectFacebookSession(context, page);
+          if (resCheck.loggedIn) {
+            const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+            if (liveCookies.length > 0) {
+              await saveEncryptedAccountCookies(
+                supabaseAdmin || db,
+                accountId,
+                acc.owner_id,
+                liveCookies,
+                'browser',
+                Boolean(supabaseAdmin)
+              ).catch(() => {});
+            }
+          }
+          return resCheck;
         }
-        return resCheck;
-      }, db);
+      );
 
       await db
         .from('social_accounts')
@@ -1453,31 +1574,33 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
         return;
       }
 
-      const status = await withAccountLock(accountId, async (context) => {
-        const page = context.pages()[0] || (await context.newPage());
-        if (!page.url().includes('facebook.com')) {
-          await page.goto('https://www.facebook.com/', {
-            waitUntil: 'domcontentloaded',
-            timeout: 45000,
-          });
-        }
-        await humanSleep(1200, 2000);
-        const resCheck = await inspectFacebookSession(context, page);
-        if (resCheck.loggedIn) {
-          const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
-          if (liveCookies.length > 0) {
-            await saveEncryptedAccountCookies(
-              supabaseAdmin || db,
-              accountId,
-              acc.owner_id,
-              liveCookies,
-              'browser',
-              Boolean(supabaseAdmin)
-            ).catch(() => {});
+      const status = await runWithAutoProxyRecovery(
+        accountId,
+        db,
+        'https://www.facebook.com/',
+        async (context) => {
+          const page = context.pages()[0] || (await context.newPage());
+          if (!page.url().includes('facebook.com')) {
+            await navigateFacebookPage(page, 'https://www.facebook.com/', 45000);
           }
+          await humanSleep(1200, 2000);
+          const resCheck = await inspectFacebookSession(context, page);
+          if (resCheck.loggedIn) {
+            const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+            if (liveCookies.length > 0) {
+              await saveEncryptedAccountCookies(
+                supabaseAdmin || db,
+                accountId,
+                acc.owner_id,
+                liveCookies,
+                'browser',
+                Boolean(supabaseAdmin)
+              ).catch(() => {});
+            }
+          }
+          return resCheck;
         }
-        return resCheck;
-      }, db);
+      );
 
       await db
         .from('social_accounts')
@@ -1527,24 +1650,26 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       // Close existing context so it relaunches cleanly with updated wd viewport + verified proxy
       await closeAccountContext(accountId);
 
-      const result = await withAccountLock(accountId, async (context) => {
-        await context.clearCookies();
-        await context.addCookies(parsedCookies);
+      const result = await runWithAutoProxyRecovery(
+        accountId,
+        db,
+        'https://www.facebook.com/',
+        async (context) => {
+          await context.clearCookies();
+          await context.addCookies(parsedCookies);
 
-        const page = context.pages()[0] || (await context.newPage());
-        // Enter through Facebook home feed naturally (like real browser restore) instead of jumping cold to Marketplace
-        await page.goto('https://www.facebook.com/', {
-          waitUntil: 'domcontentloaded',
-          timeout: 45000,
-        });
-        await humanSleep(2600, 4200);
-        await humanScroll(page, humanBetween(140, 320));
-        await humanSleep(1200, 2000);
+          const page = context.pages()[0] || (await context.newPage());
+          // Enter through Facebook home feed naturally (like real browser restore) instead of jumping cold to Marketplace
+          await navigateFacebookPage(page, 'https://www.facebook.com/', 45000);
+          await humanSleep(2600, 4200);
+          await humanScroll(page, humanBetween(140, 320));
+          await humanSleep(1200, 2000);
 
-        const session = await inspectFacebookSession(context, page);
-        const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
-        return { session, liveCookies };
-      }, db);
+          const session = await inspectFacebookSession(context, page);
+          const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+          return { session, liveCookies };
+        }
+      );
 
       const nowIso = new Date().toISOString();
       await db

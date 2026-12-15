@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   countryToLocaleTimezone,
+  ensureWorkingProxyForAccount,
+  isNetworkOrProxyTimeoutError,
   maskProxyUrl,
   parsePlaywrightProxy,
   validateProxyUrl,
@@ -56,3 +58,28 @@ test('extractViewportFromCookies reads wd dimension and buildNativeUserAgent omi
   assert.ok(ua.includes('Chrome/160.0.0.0'));
   assert.ok(!ua.includes('HeadlessChrome'));
 });
+
+test('isNetworkOrProxyTimeoutError detects ERR_TIMED_OUT and proxy/Playwright timeouts', () => {
+  assert.equal(
+    isNetworkOrProxyTimeoutError(
+      new Error('page.goto: net::ERR_TIMED_OUT at https://www.facebook.com/marketplace/create/item')
+    ),
+    true
+  );
+  assert.equal(isNetworkOrProxyTimeoutError(new Error('net::ERR_PROXY_CONNECTION_FAILED')), true);
+  assert.equal(isNetworkOrProxyTimeoutError(new Error('Timeout 60000ms exceeded.')), true);
+  assert.equal(isNetworkOrProxyTimeoutError(new Error('Login Facebook kedaluwarsa')), false);
+});
+
+test('ensureWorkingProxyForAccount returns null proxyUrl in direct mode', async () => {
+  const res = await ensureWorkingProxyForAccount({} as never, {
+    id: '00000000-0000-4000-8000-000000000001',
+    proxy_mode: 'direct',
+    proxy_url: 'http://1.2.3.4:8080',
+    proxy_country: 'ID',
+  });
+  assert.equal(res.proxyUrl, null);
+  assert.equal(res.timezone, 'Asia/Jakarta');
+  assert.equal(res.locale, 'id-ID');
+});
+

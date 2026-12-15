@@ -202,6 +202,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
         platform: 'facebook_marketplace',
         account_status: 'active',
         session_status: 'needs_login',
+        proxy_mode: 'direct',
         location: location.trim() || null,
       });
       if (error) throw error;
@@ -1015,9 +1016,9 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   onChange={(e) => setProxyMode(e.target.value as 'auto' | 'manual' | 'direct')}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
                 >
-                  <option value="auto">Auto Proxy Gratis (ID/SG)</option>
+                  <option value="direct">Direct (Tanpa Proxy - Disarankan)</option>
                   <option value="manual">Proxy Manual (HTTP/SOCKS5)</option>
-                  <option value="direct">Direct (Tanpa Proxy)</option>
+                  <option value="auto">Auto Proxy Gratis (ID/SG)</option>
                 </select>
               </div>
 

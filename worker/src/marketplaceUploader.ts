@@ -5,8 +5,9 @@ import type { Page } from 'playwright';
 import { supabaseAdmin } from './config.js';
 import {
   inspectFacebookSession,
+  navigateResilient,
   uploadScreenshotProof,
-  withAccountLock,
+  withAccountNavigationRecovery,
 } from './browserManager.js';
 
 const CONDITION_LABELS: Record<string, string[]> = {
@@ -227,14 +228,12 @@ export async function runMarketplaceUploadJob(jobId: string): Promise<void> {
       { key: 'tag_produk', type: 'text', labels: ['Tag produk', 'Product tags'] },
     ];
 
-    await withAccountLock(job.account_id, async (context) => {
+    const targetCreateUrl = `https://www.facebook.com${createPath}`;
+    await withAccountNavigationRecovery(job.account_id, targetCreateUrl, async (context) => {
       const page = context.pages()[0] || (await context.newPage());
       await page.bringToFront();
 
-      await page.goto(`https://www.facebook.com${createPath}`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 60000,
-      });
+      await navigateResilient(page, targetCreateUrl, 60000);
       await page.waitForTimeout(2500);
 
       const sessionCheck = await inspectFacebookSession(context, page);

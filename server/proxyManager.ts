@@ -686,6 +686,13 @@ export interface AccountProxyProfile {
   proxy_last_checked_at?: string | null;
 }
 
+export function isNetworkOrProxyTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|TimeoutError|Timeout\s+\d+ms\s+exceeded/i.test(
+    msg
+  );
+}
+
 export async function ensureWorkingProxyForAccount(
   db: SupabaseClient,
   account: AccountProxyProfile
@@ -715,7 +722,7 @@ export async function ensureWorkingProxyForAccount(
 
   const existingUrl = (account.proxy_url || '').trim();
   const checkedAtMs = account.proxy_last_checked_at ? Date.parse(account.proxy_last_checked_at) : 0;
-  const recentlyVerified = Boolean(existingUrl && checkedAtMs > 0 && Date.now() - checkedAtMs < 15 * 60 * 1000);
+  const recentlyVerified = Boolean(existingUrl && checkedAtMs > 0 && Date.now() - checkedAtMs < 5 * 60 * 1000);
 
   if (existingUrl && (mode === 'manual' || recentlyVerified)) {
     return {
@@ -760,7 +767,7 @@ export async function ensureWorkingProxyForAccount(
 
   if (mode === 'auto') {
     const candidates = await discoverFreeProxies([account.proxy_country || 'ID', 'SG', 'MY']);
-    const best = candidates.find((c) => c.fbReachable) || candidates[0];
+    const best = candidates.find((c) => c.fbReachable && c.latencyMs <= 3800) || candidates.find((c) => c.fbReachable);
     if (best) {
       await db
         .from('social_accounts')
@@ -787,6 +794,30 @@ export async function ensureWorkingProxyForAccount(
         isResidential: best.isResidential,
       };
     }
+
+    // Clear stale dead auto-proxy and safely fall back to Direct connection
+    if (existingUrl) {
+      await db
+        .from('social_accounts')
+        .update({
+          proxy_url: null,
+          proxy_exit_ip: null,
+          proxy_isp: 'Direct Connection',
+          proxy_is_residential: false,
+          proxy_last_checked_at: new Date().toISOString(),
+        })
+        .eq('id', account.id);
+    }
+
+    return {
+      proxyUrl: null,
+      timezone: defaultGeo.timezone,
+      locale: defaultGeo.locale,
+      country: defaultGeo.country,
+      exitIp: null,
+      isp: 'Direct Connection',
+      isResidential: false,
+    };
   }
 
   return {
@@ -799,3 +830,4 @@ export async function ensureWorkingProxyForAccount(
     isResidential: Boolean(account.proxy_is_residential),
   };
 }
+

@@ -10,6 +10,8 @@ interface ActiveContextEntry {
   context: BrowserContext;
   busy: boolean;
   lastActiveAt: number;
+  proxyUrl: string | null;
+  proxyMode: string;
 }
 
 const activeContexts = new Map<string, ActiveContextEntry>();
@@ -50,9 +52,12 @@ function buildWorkerProxyOption(rawUrl: string | null | undefined) {
   }
 }
 
-export async function getOrLaunchAccountContext(accountId: string): Promise<BrowserContext> {
+export async function getOrLaunchAccountContext(
+  accountId: string,
+  opts?: { forceDirect?: boolean }
+): Promise<BrowserContext> {
   const existing = activeContexts.get(accountId);
-  if (existing) {
+  if (existing && !opts?.forceDirect) {
     try {
       existing.context.pages();
       existing.lastActiveAt = Date.now();
@@ -61,9 +66,12 @@ export async function getOrLaunchAccountContext(accountId: string): Promise<Brow
       activeContexts.delete(accountId);
     }
   }
+  if (existing && opts?.forceDirect) {
+    await closeAccountContext(accountId);
+  }
 
   let proxyUrl: string | null = null;
-  let proxyMode = 'auto';
+  let proxyMode = 'direct';
   let locale = 'id-ID';
   let timezoneId = 'Asia/Jakarta';
   let seed = 424242;
@@ -79,7 +87,7 @@ export async function getOrLaunchAccountContext(accountId: string): Promise<Brow
       .eq('id', accountId)
       .maybeSingle();
     if (data) {
-      proxyMode = data.proxy_mode || 'auto';
+      proxyMode = opts?.forceDirect ? 'direct' : data.proxy_mode || 'direct';
       proxyUrl = proxyMode === 'direct' ? null : data.proxy_url || null;
       locale = data.proxy_locale || 'id-ID';
       timezoneId = data.proxy_timezone || 'Asia/Jakarta';
@@ -126,6 +134,8 @@ export async function getOrLaunchAccountContext(accountId: string): Promise<Brow
     context,
     busy: false,
     lastActiveAt: Date.now(),
+    proxyUrl: proxyOption ? proxyUrl : null,
+    proxyMode,
   });
 
   return context;
@@ -152,11 +162,51 @@ export function isAccountContextBusy(accountId: string): boolean {
   return Boolean(activeContexts.get(accountId)?.busy);
 }
 
+export function isWorkerNetworkTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|TimeoutError|Timeout\s+\d+ms\s+exceeded/i.test(
+    msg
+  );
+}
+
+export async function navigateResilient(
+  page: Page,
+  targetUrl: string,
+  timeoutMs = 60000
+): Promise<void> {
+  try {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/Timeout\s+\d+ms\s+exceeded/i.test(msg)) {
+      const currentUrl = page.url();
+      const hasBody = await page
+        .evaluate(() => Boolean(document.body && document.body.innerHTML.length > 100))
+        .catch(() => false);
+      if (currentUrl.includes('facebook.com') && hasBody) return;
+      await page.goto(targetUrl, {
+        waitUntil: 'commit',
+        timeout: Math.min(45000, timeoutMs),
+      });
+      await page
+        .waitForFunction(
+          () => Boolean(document.body && document.body.children.length > 0),
+          undefined,
+          { timeout: 15000 }
+        )
+        .catch(() => {});
+      return;
+    }
+    throw err;
+  }
+}
+
 export async function withAccountLock<T>(
   accountId: string,
-  fn: (context: BrowserContext) => Promise<T>
+  fn: (context: BrowserContext) => Promise<T>,
+  opts?: { forceDirect?: boolean }
 ): Promise<T> {
-  const context = await getOrLaunchAccountContext(accountId);
+  const context = await getOrLaunchAccountContext(accountId, opts);
   const entry = activeContexts.get(accountId);
   if (entry) {
     if (entry.busy) {
@@ -173,6 +223,44 @@ export async function withAccountLock<T>(
       latest.busy = false;
       latest.lastActiveAt = Date.now();
     }
+  }
+}
+
+export async function withAccountNavigationRecovery<T>(
+  accountId: string,
+  targetUrlHint: string,
+  fn: (context: BrowserContext) => Promise<T>
+): Promise<T> {
+  try {
+    return await withAccountLock(accountId, fn);
+  } catch (err) {
+    const meta = activeContexts.get(accountId);
+    const usedAutoProxy = Boolean(meta?.proxyUrl) && meta?.proxyMode !== 'manual';
+    if (usedAutoProxy && isWorkerNetworkTimeoutError(err)) {
+      await closeAccountContext(accountId);
+      if (supabaseAdmin) {
+        await supabaseAdmin
+          .from('social_accounts')
+          .update({
+            proxy_mode: 'direct',
+            proxy_url: null,
+            proxy_exit_ip: null,
+            proxy_isp: 'Direct Connection',
+            proxy_is_residential: false,
+            proxy_last_checked_at: new Date().toISOString(),
+          })
+          .eq('id', accountId);
+      }
+      return await withAccountLock(accountId, fn, { forceDirect: true });
+    }
+    if (isWorkerNetworkTimeoutError(err)) {
+      throw new Error(
+        meta?.proxyUrl
+          ? `Koneksi ke ${targetUrlHint} timeout melalui proxy. Ubah Mode Proxy ke "Direct (Tanpa Proxy)" atau ganti proxy di Anti-Blok & Proxy.`
+          : `Koneksi ke ${targetUrlHint} timeout (net::ERR_TIMED_OUT). Pastikan server worker dapat mengakses www.facebook.com tanpa blokir jaringan/DNS.`
+      );
+    }
+    throw err;
   }
 }
 
