@@ -1,0 +1,26 @@
+app = "omni-fb-worker"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  PROFILE_BASE_DIR = "/data/fb-profiles"
+  INBOX_POLL_INTERVAL_MS = "15000"
+
+[mounts]
+  source = "omni_fb_profiles"
+  destination = "/data/fb-profiles"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  memory = "2gb"
+  cpu_kind = "shared"
+  cpus = 2

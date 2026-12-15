@@ -1,0 +1,6 @@
+{
+  "name": "Omni Marketplace Command Center",
+  "description": "Multi-account marketplace workspace, product catalog, publishing queue, unified omnichannel inbox, and realtime CRM without paid API lock-in.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
