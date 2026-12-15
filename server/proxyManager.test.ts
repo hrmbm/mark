@@ -9,7 +9,7 @@ import {
   validateProxyUrl,
 } from './proxyManager.js';
 import { buildNativeUserAgent } from './humanize.js';
-import { extractViewportFromCookies } from './browserEngine.js';
+import { extractViewportFromCookies, resolveChromiumExecutable } from './browserEngine.js';
 
 test('validateProxyUrl allows public SOCKS5/HTTP proxies and blocks private SSRF hosts', () => {
   assert.equal(validateProxyUrl('socks5://103.76.149.140:1080'), 'socks5://103.76.149.140:1080');
@@ -81,5 +81,10 @@ test('ensureWorkingProxyForAccount returns null proxyUrl in direct mode', async 
   assert.equal(res.proxyUrl, null);
   assert.equal(res.timezone, 'Asia/Jakarta');
   assert.equal(res.locale, 'id-ID');
+});
+
+test('resolveChromiumExecutable finds an existing browser binary in environment', () => {
+  const resolved = resolveChromiumExecutable();
+  assert.ok(resolved.executablePath, 'Expected a Chromium or headless-shell executable path');
 });
 

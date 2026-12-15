@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { config, supabaseAdmin } from './config.js';
@@ -102,15 +103,60 @@ export async function getOrLaunchAccountContext(
   const useHeadless = config.headless || !hasDisplay;
   const proxyOption = buildWorkerProxyOption(proxyUrl);
 
+  const pickExe = (): { executablePath?: string; isHeadlessShell: boolean } => {
+    const check = (p?: string | null) => (p && fs.existsSync(p) ? p : undefined);
+    const envExe =
+      check(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim()) ||
+      check(process.env.CHROME_EXECUTABLE_PATH?.trim());
+    if (envExe) return { executablePath: envExe, isHeadlessShell: path.basename(envExe).includes('headless-shell') };
+    try {
+      const pw = check(chromium.executablePath());
+      if (pw) return { executablePath: pw, isHeadlessShell: false };
+    } catch {}
+    for (const c of [
+      '/usr/bin/google-chrome',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    ]) {
+      const found = check(c);
+      if (found) return { executablePath: found, isHeadlessShell: path.basename(found).includes('headless-shell') };
+    }
+    const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(), '/ms-playwright', path.join(os.homedir(), '.cache', 'ms-playwright')].filter(Boolean) as string[];
+    for (const r of roots) {
+      if (!fs.existsSync(r)) continue;
+      for (const e of fs.readdirSync(r).sort().reverse()) {
+        if (e.startsWith('chromium-')) {
+          const hit = check(path.join(r, e, 'chrome-linux64', 'chrome')) || check(path.join(r, e, 'chrome-linux', 'chrome'));
+          if (hit) return { executablePath: hit, isHeadlessShell: false };
+        }
+        if (e.startsWith('chromium_headless_shell-')) {
+          const hit = check(path.join(r, e, 'chrome-headless-shell-linux64', 'chrome-headless-shell'));
+          if (hit) return { executablePath: hit, isHeadlessShell: true };
+        }
+      }
+    }
+    return { executablePath: undefined, isHeadlessShell: false };
+  };
+
+  const { executablePath, isHeadlessShell } = pickExe();
+  if (!executablePath) {
+    throw new Error(
+      'Browser Chromium/Chrome tidak ditemukan. Jalankan "npx playwright install chromium" di server atau instal Google Chrome.'
+    );
+  }
+
   const context = await chromium.launchPersistentContext(profileDir, {
-    headless: false,
+    executablePath,
+    headless: isHeadlessShell,
     locale,
     timezoneId,
     viewport: null,
     ...(proxyOption ? { proxy: proxyOption } : {}),
     ignoreDefaultArgs: ['--enable-automation'],
     args: [
-      ...(useHeadless ? ['--headless=new'] : []),
+      ...(!isHeadlessShell && useHeadless ? ['--headless=new'] : []),
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',

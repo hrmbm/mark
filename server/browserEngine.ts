@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium as patchrightChromium } from 'patchright';
 import { chromium as playwrightChromium, type BrowserContext } from 'playwright';
 import { patchContext as patchCloakHumanContext, resolveConfig as resolveCloakHumanConfig } from 'cloakbrowser/human';
@@ -39,27 +41,162 @@ export function getRuntimeCloakBrowserKey(): string {
   return runtimeCloakBrowserKey || (process.env.CLOAKBROWSER_LICENSE_KEY || '').trim();
 }
 
+function fileExistsExecutable(p: string | undefined | null): string | undefined {
+  if (!p) return undefined;
+  try {
+    return fs.existsSync(p) ? p : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveChromiumExecutable(): {
+  executablePath?: string;
+  isHeadlessShell: boolean;
+} {
+  // 1. Explicit environment override
+  const envExe =
+    fileExistsExecutable(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim()) ||
+    fileExistsExecutable(process.env.CHROME_EXECUTABLE_PATH?.trim());
+  if (envExe) {
+    return {
+      executablePath: envExe,
+      isHeadlessShell: path.basename(envExe).includes('headless-shell'),
+    };
+  }
+
+  // 2. Patchright / Playwright default expected executable
+  try {
+    const prExe = fileExistsExecutable(patchrightChromium.executablePath());
+    if (prExe) return { executablePath: prExe, isHeadlessShell: false };
+  } catch {
+    // Ignore
+  }
+  try {
+    const pwExe = fileExistsExecutable(playwrightChromium.executablePath());
+    if (pwExe) return { executablePath: pwExe, isHeadlessShell: false };
+  } catch {
+    // Ignore
+  }
+
+  // 3. System Chrome / Chromium binaries
+  const systemCandidates = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ];
+  for (const candidate of systemCandidates) {
+    const found = fileExistsExecutable(candidate);
+    if (found) return { executablePath: found, isHeadlessShell: false };
+  }
+
+  // 4. Scan Playwright cache directories for any installed chromium or chromium_headless_shell
+  const cacheRoots = Array.from(
+    new Set(
+      [
+        process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+        '/ms-playwright',
+        path.join(os.homedir(), '.cache', 'ms-playwright'),
+        path.join(os.homedir(), 'AppData', 'Local', 'ms-playwright'),
+      ].filter((v): v is string => Boolean(v))
+    )
+  );
+
+  // Prefer full Chromium over headless-shell if both exist in cache
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(root).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith('chromium-')) continue;
+      const fullCandidates = [
+        path.join(root, entry, 'chrome-linux64', 'chrome'),
+        path.join(root, entry, 'chrome-linux', 'chrome'),
+        path.join(root, entry, 'chrome-win64', 'chrome.exe'),
+        path.join(root, entry, 'chrome-win', 'chrome.exe'),
+        path.join(
+          root,
+          entry,
+          'chrome-mac',
+          'Google Chrome for Testing.app',
+          'Contents',
+          'MacOS',
+          'Google Chrome for Testing'
+        ),
+        path.join(
+          root,
+          entry,
+          'chrome-mac-arm64',
+          'Google Chrome for Testing.app',
+          'Contents',
+          'MacOS',
+          'Google Chrome for Testing'
+        ),
+      ];
+      for (const candidate of fullCandidates) {
+        const found = fileExistsExecutable(candidate);
+        if (found) return { executablePath: found, isHeadlessShell: false };
+      }
+    }
+  }
+
+  // Fall back to Playwright chrome-headless-shell if full Chrome isn't installed (e.g. cloud containers)
+  for (const root of cacheRoots) {
+    const symlinkCandidates = [
+      path.join(root, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+      path.join(root, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+    ];
+    for (const candidate of symlinkCandidates) {
+      const found = fileExistsExecutable(candidate);
+      if (found) return { executablePath: found, isHeadlessShell: true };
+    }
+    if (!fs.existsSync(root)) continue;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(root).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith('chromium_headless_shell-')) continue;
+      const shellCandidates = [
+        path.join(root, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+        path.join(root, entry, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+        path.join(root, entry, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+        path.join(root, entry, 'chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+      ];
+      for (const candidate of shellCandidates) {
+        const found = fileExistsExecutable(candidate);
+        if (found) return { executablePath: found, isHeadlessShell: true };
+      }
+    }
+  }
+
+  return { executablePath: undefined, isHeadlessShell: false };
+}
+
 export function getAntiDetectEngineStatus() {
   const cloakKey = getRuntimeCloakBrowserKey();
   const cloakBinaryOverride = (process.env.CLOAKBROWSER_BINARY_PATH || '').trim();
-  const pwExe = safePlaywrightExe();
-  const chromeMajor = detectChromeMajorFromBinary(pwExe);
+  const { executablePath } = resolveChromiumExecutable();
+  const chromeMajor = detectChromeMajorFromBinary(executablePath);
   return {
     cloakBrowserConfigured: Boolean(cloakKey || cloakBinaryOverride),
-    patchrightReady: Boolean(pwExe && fs.existsSync(pwExe)),
+    patchrightReady: Boolean(executablePath && fs.existsSync(executablePath)),
     cloakHumanActive: true,
     chromeMajor,
     defaultEngine: cloakKey || cloakBinaryOverride ? 'cloakbrowser' : 'patchright-cloakhuman',
   };
-}
-
-function safePlaywrightExe(): string | undefined {
-  try {
-    const exe = playwrightChromium.executablePath();
-    return exe && fs.existsSync(exe) ? exe : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function extractViewportFromCookies(
@@ -122,13 +259,19 @@ export async function launchStealthPersistentContext(
     }
   }
 
-  // Tier 2: Patchright (CDP Runtime.enable leak patched) + full Chrome (--headless=new) + CloakBrowser/Human Bezier layer
-  const executablePath = safePlaywrightExe();
+  // Tier 2: Patchright (CDP Runtime.enable leak patched) + resolved Chrome/Chromium/Headless Shell + CloakHuman
+  const { executablePath, isHeadlessShell } = resolveChromiumExecutable();
+  if (!executablePath) {
+    throw new Error(
+      'Browser Chromium/Chrome tidak ditemukan. Jalankan "npx playwright install chromium" di terminal atau instal Google Chrome di perangkat Anda.'
+    );
+  }
+
   const chromeMajor = detectChromeMajorFromBinary(executablePath);
   const nativeUa = buildNativeUserAgent(chromeMajor);
 
   const commonArgs = [
-    ...(hasDisplay ? [] : ['--headless=new']),
+    ...(!isHeadlessShell && !hasDisplay ? ['--headless=new'] : []),
     '--no-sandbox',
     '--disable-dev-shm-usage',
     '--disable-blink-features=AutomationControlled',
@@ -148,7 +291,7 @@ export async function launchStealthPersistentContext(
 
   const launchOpts = {
     executablePath,
-    headless: false,
+    headless: isHeadlessShell,
     viewport: null,
     locale,
     timezoneId: timezone,
@@ -191,3 +334,4 @@ export async function launchStealthPersistentContext(
     chromeMajor,
   };
 }
+
